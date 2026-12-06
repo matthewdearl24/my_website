@@ -1,0 +1,248 @@
+---
+title: "Mapping the Wild: Decoding What Makes a National Park Trail Elite"
+subtitle: "Decoding Trail Appeal, Route Structure, and Environmental Landmarks"
+author: "Matthew Earl"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    code-tools: true
+    theme: cosmo
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## 1. The Hook & The Big Picture
+
+I'll be honest: if you gave me the choice between a Saturday on a trail and a Saturday at LaVell Edwards Stadium, I'm picking the stadium every time. But millions of people head out to National Parks every year and leave behind thousands of trail ratings. So what turns a long, tiring hike into a 5-star experience? Is it a great view, or does something like route layout matter more?
+
+I looked at 3,197 rated trails to find out. Waterfalls and views are what hikers reward. A waterfall adds about 0.10 points on a 5-point scale, while wildlife adds only about 0.04. Views add about 0.17 points on out and back trails and about 0.09 on loops, with no clear effect on point to point trails, although that difference is only a hint (interaction p = 0.086). When everything else is equal, loops beat out and back routes by about 0.08 points.
+
+After adjusting for trail length, elevation, and features, **Channel Islands National Park** comes out on top among parks with at least 20 trails, with Canyonlands right behind it. The model's assumptions aren't perfect, so I'll cover that at the end.
+
+---
+
+## 2. Data Preparation & Model Specification
+
+Since most readers are American, I converted trail length to miles and elevation gain to feet. I also checked the ratings, which should run from 1 to 5.
+
+```{r check-zeros}
+library(tidyverse)
+library(jsonlite)
+library(emmeans)
+library(car)
+library(broom)
+
+trails_raw <- fromJSON("all_trails.json", flatten = TRUE)
+
+trails_raw %>%
+  summarise(
+    n_total = n(),
+    n_zero_rating = sum(average_rating == 0, na.rm = TRUE),
+    median_reviews_of_zero_rated = median(number_of_reviews[average_rating == 0],
+                                          na.rm = TRUE)
+  )
+```
+
+Out of 3,313 trails, 116 have a rating of exactly 0, which can't happen on a 1-5 scale. Their median number of reviews is 0, so they're just unrated trails. I removed them, since otherwise "no rating" would count as "terrible rating." This mattered: with the zeros in, the waterfall and wildlife effects were about twice as big.
+
+```{r setup-and-clean}
+trails <- trails_raw %>%
+  drop_na(average_rating, length_meters, elevation_gain_meters,
+          route_type, park_name) %>%
+  filter(average_rating >= 1) %>%     # 0 means "not yet rated" on a 1-5 scale
+  mutate(
+    length_miles = length_meters * 0.000621371,
+    elevation_gain_feet = elevation_gain_meters * 3.28084,
+    route_type = as.factor(route_type),
+    difficulty_rating = as.factor(difficulty_rating),
+    park_name = as.factor(park_name),
+    has_waterfall = as.logical(has_waterfall),
+    has_wildlife = as.logical(has_wildlife),
+    has_views = as.logical(has_views)
+  )
+
+nrow(trails)
+n_distinct(trails$park_name)
+```
+
+That leaves 3,197 trails across 58 parks. Some parks have hundreds of trails and some only have one or two, which matters for the leaderboard.
+
+### The model
+
+- **`park_name`** is the main comparison.
+- **`length_miles` and `elevation_gain_feet`** keep parks with short, easy trails from looking better than they are.
+- **`difficulty_rating`** is a factor because it's a category score, and I didn't want to assume equal steps between levels.
+- **`has_waterfall` and `has_wildlife`** keep the view and park effects from getting mixed up with them.
+- **`route_type * has_views`** is the interaction. I thought a view might matter more on a route that's boring without one.
+
+```{r fit-model}
+model_trails <- lm(
+  average_rating ~ park_name + difficulty_rating + length_miles +
+    elevation_gain_feet + has_waterfall + has_wildlife +
+    route_type * has_views,
+  data = trails
+)
+```
+
+---
+
+## 3. Decoding the Model
+
+### Does the interaction belong?
+
+I tested `route_type * has_views` with Type II sums of squares at α = 0.05.
+
+```{r anova}
+Anova(model_trails, type = "II")
+```
+
+The interaction has F(2, 3127) = 2.46 and p = 0.086, which is not significant at α = 0.05. I don't have enough evidence to say the value of a view depends on route type. It's close, so I kept it in the model, but I treat the differences between layouts as hints.
+
+### Do scenic views matter more on certain layouts?
+
+```{r interaction-plot}
+route_view_emm <- emmeans(model_trails, ~ route_type | has_views)
+route_view_df <- as.data.frame(route_view_emm)
+
+ggplot(route_view_df,
+       aes(x = route_type, y = emmean, color = has_views, group = has_views)) +
+  geom_point(size = 3.5, position = position_dodge(width = 0.2)) +
+  geom_line(linewidth = 1, position = position_dodge(width = 0.2)) +
+  geom_errorbar(
+    aes(ymin = lower.CL, ymax = upper.CL),
+    width = 0.15, linewidth = 0.8,
+    position = position_dodge(width = 0.2)
+  ) +
+  scale_color_manual(
+    values = c("FALSE" = "#7f8c8d", "TRUE" = "#2e8b57"),
+    labels = c("No Views", "Scenic Views")
+  ) +
+  labs(
+    title = "Do Scenic Views Matter More on Certain Trail Layouts?",
+    subtitle = "Baseline-adjusted expected ratings by route type and view presence (95% CIs)",
+    x = "Route Structure",
+    y = "Adjusted Average Rating (1-5 Scale)",
+    color = "Trail Feature"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "top")
+```
+
+The lines aren't parallel. Views help most on out and back trails (about 4.16 to 4.33), a little on loops (about 4.28 to 4.37), and the lines cross on point to point trails. Those error bars are the widest because there are only 300 point to point trails.
+
+### Loop vs. out and back: who's the crowd favorite?
+
+I compared the adjusted means with a Tukey adjustment at α = 0.05, averaging over view status.
+
+```{r route-comparison}
+trails %>% count(route_type)
+
+route_overall_emm <- emmeans(model_trails, ~ route_type)
+route_overall_emm
+pairs(route_overall_emm, adjust = "tukey")
+```
+
+Loops win. The adjusted mean is 4.32 for loops and 4.24 for out and back, a difference of 0.080 points (Tukey-adjusted p = 0.023), so the crowd favorite is the loop, though the gap is small. Point to point trails score highest (4.51), but there are only 300 of them, so I'd be careful with that result.
+
+### What is a landmark worth?
+
+```{r waterfall-wildlife}
+tidy(model_trails, conf.int = TRUE) %>%
+  filter(term %in% c("has_waterfallTRUE", "has_wildlifeTRUE")) %>%
+  select(term, estimate, std.error, conf.low, conf.high, p.value) %>%
+  knitr::kable(digits = 3)
+```
+
+Because of the interaction, I report the view effect (views minus no views) for each route type:
+
+```{r view-effects}
+view_contrasts <- emmeans(model_trails, revpairwise ~ has_views | route_type)
+confint(view_contrasts$contrasts) %>%
+  knitr::kable(digits = 3)
+```
+
+Holding everything else constant, a waterfall adds about 0.10 points (95% CI: 0.05 to 0.15) and wildlife adds about 0.04 points (95% CI: 0.00 to 0.08), which is tiny. A view adds about 0.17 points on out and back trails (CI: 0.09 to 0.25), about 0.09 on loops (CI: -0.002 to 0.18), and nothing clear on point to point trails (CI: -0.33 to 0.15).
+
+So which pays off most? A view on an out and back trail is the biggest reward, but the waterfall is the steadier bonus on every layout, and wildlife matters least.
+
+---
+
+## 4. Ranking the Parks on Equal Footing
+
+Raw average ratings can be misleading because parks differ in trail length and elevation. The estimated marginal means below hold those factors constant so parks are compared fairly.
+
+Some parks only have one or two trails, which makes their adjusted means very noisy, so the leaderboard only shows parks with at least 20 trails. Another cutoff would also be fine, but it matters at the top: Channel Islands has exactly 20 trails, and with a cutoff of 21 or more, Canyonlands would be first.
+
+```{r leaderboard-table}
+park_counts <- trails %>% count(park_name, name = "n_trails")
+
+park_df <- as.data.frame(emmeans(model_trails, ~ park_name)) %>%
+  left_join(park_counts, by = "park_name") %>%
+  filter(n_trails >= 20) %>%
+  arrange(desc(emmean))
+
+park_df %>%
+  select(park_name, n_trails, emmean, SE, lower.CL, upper.CL) %>%
+  knitr::kable(
+    digits = 3,
+    col.names = c("National Park", "Trails", "Adjusted Rating", "SE",
+                  "Lower 95% CI", "Upper 95% CI")
+  )
+```
+
+```{r leaderboard-plot, fig.height=9, fig.width=8}
+ggplot(park_df, aes(x = reorder(park_name, emmean), y = emmean)) +
+  geom_pointrange(aes(ymin = lower.CL, ymax = upper.CL),
+                  color = "#1b4332", size = 0.7) +
+  coord_flip() +
+  labs(
+    title = "The Gold Standard National Parks Leaderboard",
+    subtitle = "Baseline-adjusted hiker satisfaction (parks with 20+ trails)",
+    x = NULL,
+    y = "Estimated Marginal Mean Rating (95% CI)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+**Channel Islands National Park** takes the top spot at about 4.64, followed by Canyonlands (4.61), Capitol Reef (4.55), Sequoia and Kings Canyon (4.54), and Rocky Mountain (4.53). It's the best estimate, but not a clear winner. With only 20 trails its interval (4.43 to 4.86) is wide and overlaps with Canyonlands and the other top parks. At the bottom, Everglades (3.84) and Mammoth Cave (4.05) are clearly below the leaders.
+
+---
+
+## 5. Checking the Model Assumptions
+
+```{r diagnostics, fig.height=7, fig.width=8}
+par(mfrow = c(2, 2))
+plot(model_trails)
+par(mfrow = c(1, 1))
+```
+
+**Linearity:** Mostly fine. The red line in the Residuals vs. Fitted plot stays near zero. The diagonal stripes are there because ratings come in fixed steps. One trail has a fitted value above 5, which isn't possible on this scale.
+
+**Equal variance:** Mostly okay. The red line in the Scale-Location plot slopes down a little on the left, so trails with lower predicted ratings have slightly more spread. It's much milder than before I removed the zeros.
+
+**Normality:** This is the weakest assumption. The Q-Q plot follows the line in the middle, but the lower tail curves way off. A small group of trails are rated far lower than predicted, which is a ceiling effect since most ratings are packed near 5.
+
+```{r low-rated-check}
+trails %>%
+  summarise(
+    n_rated_2_or_below = sum(average_rating <= 2),
+    median_reviews_those_trails = median(number_of_reviews[average_rating <= 2]),
+    median_reviews_all_trails = median(number_of_reviews)
+  )
+```
+
+Only 21 trails are rated 2 or below, and their median number of reviews is 1 (versus 19 for a typical trail), so one unhappy hiker can drag those averages down.
+
+**Leverage and influence:** No trail crosses the Cook's distance lines, so no single trail is driving the results.
+
+**Independence:** This can't be checked with a plot, and I don't think it's fully met. Trails in the same park or near the same city probably share things I didn't measure, so their errors are likely related. `park_name` handles some of that, but nothing accounts for city. Trails with only a few reviews are also noisier, and the model treats them the same as trails with thousands.
+
+**What this means:** With over 3,000 trails, I'm fairly confident in the main patterns. Waterfalls and views overall (both p < 0.001) are solid. Results near the cutoff should be taken more lightly: wildlife (p = 0.049), loop vs. out and back (p = 0.023), and the interaction (p = 0.086). The park leaderboard is the weakest part, since many parks have few trails and the top spots overlap.
+
+All in all, if you want a highly rated trail, find one with a waterfall, and if it's an out and back, a view really helps. And if you'd rather be at LaVell Edwards Stadium, I get it.
